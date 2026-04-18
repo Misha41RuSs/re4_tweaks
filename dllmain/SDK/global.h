@@ -190,7 +190,7 @@ struct __declspec(align(4)) GLOBAL_WK
 	uint32_t* RoomMes_4F20;
 	void* pCamCore_4F24;
 	void* pCamRoom_4F28;
-	struct GLOBAL_WK::RTP* Rtp_4F2C;
+	struct RTP* Rtp_4F2C;
 	EMINFO_DATA* pEmi_4F30;
 	uint32_t* pOsd_4F34;
 	int8_t AreaNo_4F38;

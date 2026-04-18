@@ -2,6 +2,39 @@
 #include "dllmain.h"
 #include "Settings.h"
 #include "Patches.h"
+#include "input.hpp"
+
+// XInput constants — defined manually to avoid include-order issues with Xinput.h
+#ifndef XINPUT_GAMEPAD_LEFT_THUMB
+#define XINPUT_GAMEPAD_LEFT_THUMB 0x0040
+#endif
+#ifndef XINPUT_GAMEPAD_LEFT_SHOULDER
+#define XINPUT_GAMEPAD_LEFT_SHOULDER 0x0100
+#endif
+#ifndef XINPUT_GAMEPAD_RIGHT_SHOULDER
+#define XINPUT_GAMEPAD_RIGHT_SHOULDER 0x0200
+#endif
+#ifndef XINPUT_GAMEPAD_A
+#define XINPUT_GAMEPAD_A  0x1000
+#endif
+#ifndef XINPUT_GAMEPAD_B
+#define XINPUT_GAMEPAD_B  0x2000
+#endif
+
+// Minimal XINPUT_STATE layout (matches the real struct exactly for 32-bit)
+struct MY_XINPUT_GAMEPAD {
+	WORD  wButtons;
+	BYTE  bLeftTrigger;
+	BYTE  bRightTrigger;
+	SHORT sThumbLX;
+	SHORT sThumbLY;
+	SHORT sThumbRX;
+	SHORT sThumbRY;
+};
+struct MY_XINPUT_STATE {
+	DWORD            dwPacketNumber;
+	MY_XINPUT_GAMEPAD Gamepad;
+};
 
 uintptr_t* ptrAimSpeedFldAddr;
 
@@ -17,6 +50,100 @@ float* fAnalogRX;
 float* fAnalogRY;
 
 int RawAnalogLX;
+int RawAnalogLY;
+
+#include "../external/eHooking/Hook.h"
+
+// -----------------------------------------------------------------------
+// XInputGetState API hook — alias B button (and full-forward stick) to A.
+// This fires BEFORE the game's PadXinputRead processes the raw XInput state,
+// so the game's own JOY→KEY translation sees JOY_A and sets KEY_RUN.
+// -----------------------------------------------------------------------
+typedef DWORD(WINAPI* PFN_XInputGetState)(DWORD, MY_XINPUT_STATE*);
+static PFN_XInputGetState g_realXInputGetState = nullptr;
+
+static DWORD WINAPI MyXInputGetState(DWORD dwUserIndex, MY_XINPUT_STATE* pState)
+{
+	DWORD result = g_realXInputGetState(dwUserIndex, pState);
+	if (result == ERROR_SUCCESS && pState)
+	{
+		WORD& btn = pState->Gamepad.wButtons;
+
+		// We use a static variable to keep track of the sprint toggle state.
+		// NOTE: XInputGetState is polled continuously, so static state per game works fine.
+		static bool s_bSprintToggle = false;
+		static bool s_prevL3 = false;
+
+		bool bL3_down = (btn & XINPUT_GAMEPAD_LEFT_THUMB) != 0;
+		bool bL3_just_pressed = bL3_down && !s_prevL3;
+		s_prevL3 = bL3_down;
+
+		// Are we moving the stick significantly forward?
+		bool bMovingForward = pState->Gamepad.sThumbLY > (SHORT)(0.60f * 32767.0f);
+		bool bStickReleased = pState->Gamepad.sThumbLY < (SHORT)(0.10f * 32767.0f);
+
+		// Toggle logic
+		bool bIsAiming = (pState->Gamepad.bLeftTrigger > 30) || (pState->Gamepad.bRightTrigger > 30) || 
+						 (btn & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER));
+
+		if (bIsAiming || bStickReleased)
+		{
+			// Cancel toggle if stick is released or player aims
+			s_bSprintToggle = false;
+		}
+		else if (bMovingForward && bL3_just_pressed)
+		{
+			s_bSprintToggle = true;
+		}
+
+		// Apply the run button if the toggle is active
+		if (s_bSprintToggle)
+		{
+			// We inject A button (which is default run/action in RE4)
+			btn |= XINPUT_GAMEPAD_A;
+		}
+	}
+	return result;
+}
+
+static FARPROC p_XInputGetState = nullptr;
+
+static void HookXInputGetState()
+{
+	static const wchar_t* kXInputDlls[] = {
+		L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll", nullptr
+	};
+
+	HMODULE hXInput = nullptr;
+	for (int i = 0; kXInputDlls[i]; ++i)
+	{
+		hXInput = GetModuleHandleW(kXInputDlls[i]);
+		if (hXInput)
+			break;
+	}
+
+	if (!hXInput)
+	{
+		spd::log()->warn("[RunFix] No loaded XInput DLL found. Checking if ReShade wrap or system is lazy-loading...");
+		// Fallback: try loading the most common ones just in case we are running early
+		hXInput = LoadLibraryW(L"xinput1_3.dll");
+		if (!hXInput) hXInput = LoadLibraryW(L"xinput1_4.dll");
+	}
+
+	if (hXInput)
+	{
+		FARPROC proc = Hook::GetProcAddress(hXInput, "XInputGetState");
+		if (proc)
+		{
+			InterlockedExchangePointer((PVOID*)&p_XInputGetState, Hook::HotPatch(proc, "XInputGetState", MyXInputGetState));
+			g_realXInputGetState = (PFN_XInputGetState)InterlockedCompareExchangePointer((PVOID*)&p_XInputGetState, nullptr, nullptr);
+			spd::log()->info("[RunFix] XInputGetState API Hook installed successfully");
+			return;
+		}
+	}
+	
+	spd::log()->warn("[RunFix] Failed to find or hook XInputGetState.");
+}
 
 void re4t::init::ControllerTweaks()
 {
@@ -46,6 +173,7 @@ void re4t::init::ControllerTweaks()
 
 	// Deadzone tweaks
 	{
+
 		// Nop the extra deadzones that were added for Xinput inside PadRead
 		// No idea why this even exists since PadXinputRead also has deadzones for both sticks already. Oh well.
 		if (re4t::cfg->bRemoveExtraXinputDeadzone)
@@ -71,13 +199,41 @@ void re4t::init::ControllerTweaks()
 			void operator()(injector::reg_pack& regs)
 			{
 				RawAnalogLX = *(int16_t*)(regs.esi - 0x44);
-				//RawAnalogLY = *(int16_t*)(regs.esi - 0x42);
+				RawAnalogLY = *(int16_t*)(regs.esi - 0x42);
 				//RawAnalogRX = *(int16_t*)(regs.esi - 0x40);
 				//RawAnalogRY = *(int16_t*)(regs.esi - 0x3E);
 				// Code we overwrote
 				regs.edx = *g_XInputDeadzone_LS;
+
+				// Try JOY_A injection at this EARLY point (before deadzone write, possibly before key translation).
+				// If key translation reads JOY.on_14 AFTER StoreRawAnalog fires, the injection will produce KEY_RUN.
+				if (JoyPtr())
+				{
+					JOY* joy = JoyPtr();
+					float stickY = (float)RawAnalogLY / 32767.0f;
+					bool bFwd  = (stickY > 0.85f);
+					bool bWantRun = ((uint32_t)joy->on_14  & (uint32_t)JOY_BTN::JOY_B) || bFwd;
+					bool bWantTrg = ((uint32_t)joy->trg_18 & (uint32_t)JOY_BTN::JOY_B);
+					static bool s_prevFwd = false;
+					if (bFwd && !s_prevFwd) bWantTrg = true;
+					s_prevFwd = bFwd;
+
+					if (bWantRun)
+						joy->on_14  = (JOY_BTN)((uint32_t)joy->on_14  | (uint32_t)JOY_BTN::JOY_A);
+					if (bWantTrg)
+						joy->trg_18 = (JOY_BTN)((uint32_t)joy->trg_18 | (uint32_t)JOY_BTN::JOY_A);
+
+					// Log on B first-press: print key_btn_on BEFORE any of our later hooks have a chance to modify it
+					if ((uint32_t)joy->trg_18 & (uint32_t)JOY_BTN::JOY_B)
+						spd::log()->info("[StoreRaw] B trg  on14={:#010x} key_on={:#010x}",
+							(uint32_t)joy->on_14,
+							ptrKey_btn_on ? *(uint32_t*)ptrKey_btn_on : 0u);
+				}
 			}
+			
 		}; injector::MakeInline<StoreRawAnalog>(pattern.count(1).get(0).get<uint32_t>(0), pattern.count(1).get(0).get<uint32_t>(7));
+
+
 
 		// Get pointers to the floats sub_964490 use for checking if the sticks are moving.
 		// (Are these the origins of the AnalogR*_ and AnalogL*_ values?)
@@ -106,9 +262,40 @@ void re4t::init::ControllerTweaks()
 					*g_XInputDeadzone_LS = iDefaultXIDeadzone_LS;
 					*g_XInputDeadzone_RS = iDefaultXIDeadzone_RS;
 				}
+
+				// Alias JOY_B -> JOY_A so the game's own A-button run logic triggers naturally.
+				// Also alias full-forward stick -> JOY_A for original-RE4-style auto-run.
+				// We work at the JOY struct level so ALL game code (key translation, move FSM)
+				// sees A as pressed whenever B or full stick is detected.
+				if (JoyPtr())
+				{
+					JOY* joy = JoyPtr();
+
+					// Rising-edge tracker for stick forward
+					static bool s_prevStickFwd = false;
+					float stickY = (float)RawAnalogLY / 32767.0f;
+					bool bStickFwd  = (stickY > 0.85f);
+					bool bStickEdge = bStickFwd && !s_prevStickFwd;
+					s_prevStickFwd = bStickFwd;
+
+					bool bAlias_on  = ((uint32_t)joy->on_14  & (uint32_t)JOY_BTN::JOY_B) || bStickFwd;
+					bool bAlias_trg = ((uint32_t)joy->trg_18 & (uint32_t)JOY_BTN::JOY_B) || bStickEdge;
+
+					if (bAlias_on)
+						joy->on_14  = (JOY_BTN)((uint32_t)joy->on_14  | (uint32_t)JOY_BTN::JOY_A);
+					if (bAlias_trg)
+						joy->trg_18 = (JOY_BTN)((uint32_t)joy->trg_18 | (uint32_t)JOY_BTN::JOY_A);
+
+					// Log on first B press frame for diagnostics
+					if ((uint32_t)joy->trg_18 & (uint32_t)JOY_BTN::JOY_B)
+						spd::log()->info("[DZwrite] B just pressed -> on14={:#010x} trg18={:#010x} stickY={:.3f}  key_on={:#010x}  key_trg={:#010x}",
+							(uint32_t)joy->on_14, (uint32_t)joy->trg_18, stickY,
+							ptrKey_btn_on ? *(uint32_t*)ptrKey_btn_on : 0u,
+							ptrKey_btn_trg ? *(uint32_t*)ptrKey_btn_trg : 0u);
+				}
 			}
 		}; injector::MakeInline<PadXinputReadDZwrite>(pattern.count(1).get(0).get<uint32_t>(0), pattern.count(1).get(0).get<uint32_t>(6));
-
+		
 		// This function (sub_964490) is responsible for updating the game's iLastUsedController variable. For Xinput, it seems to be just checking if the
 		// floats aren't 0 before assuming a controller is being used, and writing Xinput as iLastUsedController.
 		// OverrideXinputDeadzone revealed that, even in the vanilla game, this can cause false positives if the analog sticks have more than 0.1% of drift in any direction.
@@ -132,6 +319,27 @@ void re4t::init::ControllerTweaks()
 					regs.ef |= (1 << regs.parity_flag);
 				else
 					regs.ef &= ~(1 << regs.parity_flag);
+
+				// Write KEY_RUN directly into game's key_btn_on memory.
+				// This runs every frame in the input processing phase, so the movement
+				// code that decides walk->run transition will see our KEY_RUN bit.
+				if (ptrKey_btn_on && JoyPtr())
+				{
+					JOY* joy = JoyPtr();
+					bool bWantRun = false;
+
+					// Button B held (JOY_B = 0x200)
+					if ((uint32_t)joy->on_14 & (uint32_t)JOY_BTN::JOY_B)
+						bWantRun = true;
+
+					// Left stick fully forward (positive Y = forward)
+					float stickY = (float)RawAnalogLY / 32767.0f;
+					if (stickY > 0.85f)
+						bWantRun = true;
+
+					if (bWantRun)
+						*(uint32_t*)(ptrKey_btn_on) |= (uint32_t)KEY_BTN::KEY_RUN;
+				}
 			}
 		}; injector::MakeInline<LastUsedDeviceHook>(pattern_begin.count(1).get(0).get<uint32_t>(2), pattern_end.count(1).get(0).get<uint32_t>(0));
 
@@ -236,6 +444,8 @@ void re4t::init::ControllerTweaks()
 		injector::MakeInline<WalkTurnHookNoDeadzone>(pattern.count(1).get(0).get<uint32_t>(0), pattern.count(1).get(0).get<uint32_t>(72));
 	}
 
+
+
 	// Fix joyFireOn bug with type III controls
 	// When using type III config, knocking an enemy into a vulnerable state while in melee range with them interrupts your gunfire until you release the trigger
 	// We just need to update joyFireOn's existing check for type II controls to check for type III controls as well
@@ -252,4 +462,82 @@ void re4t::init::ControllerTweaks()
 			}
 		}; injector::MakeInline<joyFireOn_TypeIIIFix>(pattern.count(1).get(0).get<uint32_t>(0), pattern.count(1).get(0).get<uint32_t>(9));
 	}
+
+	// Hook the key_btn_on READ (unique pattern "A1... 33 C9 83 E0 ? 83 3D").
+	// Injects KEY_RUN into eax right after the read, so all downstream checks see it.
+	{
+		auto pattern = hook::pattern("A1 ? ? ? ? 33 C9 83 E0 ? 83 3D");
+		struct KeyBtnOnTransitionHook
+		{
+			void operator()(injector::reg_pack& regs)
+			{
+				regs.eax = *(uint32_t*)(ptrKey_btn_on); // replicate A1
+				if (isController() && JoyPtr())
+				{
+					JOY* joy = JoyPtr();
+					bool bWantRun = ((uint32_t)joy->on_14 & (uint32_t)JOY_BTN::JOY_B)
+						|| ((float)RawAnalogLY / 32767.0f > 0.85f);
+					if (bWantRun)
+						regs.eax |= (uint32_t)KEY_BTN::KEY_RUN;
+				}
+			}
+		}; injector::MakeInline<KeyBtnOnTransitionHook>(pattern.count(1).get(0).get<uint32_t>(0), pattern.count(1).get(0).get<uint32_t>(5));
+		uint8_t keyOnMask = *pattern.count(1).get(0).get<uint8_t>(9); // byte after "83 E0" is the AND mask
+		spd::log()->info("{} -> KeyBtnOnTransitionHook (on) applied, AND mask after read = 0x{:02X}", __FUNCTION__, keyOnMask);
+	}
+
+	// Hook the key_btn_trg READ (unique pattern "A1... 25 ... 0B C1 74 ? 88 0D").
+	// key_btn_trg has bits set only on the FIRST frame a key is pressed.
+	// The walk-to-run TRANSITION likely checks key_btn_trg & KEY_RUN.
+	// Inject KEY_RUN here too so the transition fires when B is first pressed
+	// OR when the stick first crosses the run threshold.
+	{
+		auto pattern = hook::pattern("A1 ? ? ? ? 25 ? ? ? ? 0B C1 74 ? 88 0D");
+		struct KeyBtnTrgTransitionHook
+		{
+			void operator()(injector::reg_pack& regs)
+			{
+				regs.eax = *(uint32_t*)(ptrKey_btn_trg); // replicate A1
+
+				// DEBUG: log every 90 calls
+				static int s_dbgCtr = 0;
+				if (++s_dbgCtr >= 90)
+				{
+					s_dbgCtr = 0;
+					JOY* joy = JoyPtr();
+					spd::log()->info("[TrgHook] eax={:#010x}  trg18={:#010x}  on14={:#010x}  RawLY={}  isCtrl={}",
+						regs.eax,
+						joy ? (uint32_t)joy->trg_18 : 0u,
+						joy ? (uint32_t)joy->on_14 : 0u,
+						RawAnalogLY,
+						isController() ? 1 : 0);
+				}
+
+				if (isController() && JoyPtr())
+				{
+					JOY* joy = JoyPtr();
+					// Use trg_18 so we only fire KEY_RUN on the FIRST frame B is pressed
+					bool bWantRunTrg = ((uint32_t)joy->trg_18 & (uint32_t)JOY_BTN::JOY_B);
+					// For stick: detect first crossing of 0.85 threshold (rising edge)
+					static bool s_wasStickForward = false;
+					float stickY = (float)RawAnalogLY / 32767.0f;
+					bool bStickForward = (stickY > 0.85f);
+					if (bStickForward && !s_wasStickForward)
+						bWantRunTrg = true;
+					s_wasStickForward = bStickForward;
+
+					if (bWantRunTrg)
+					{
+						regs.eax |= (uint32_t)KEY_BTN::KEY_RUN;
+						spd::log()->info("[TrgHook] INJECTED KEY_RUN  trg18={:#010x}  stickY={:.3f}  eax_after={:#010x}",
+							(uint32_t)joy->trg_18, stickY, regs.eax);
+					}
+				}
+			}
+		}; injector::MakeInline<KeyBtnTrgTransitionHook>(pattern.count(1).get(0).get<uint32_t>(0), pattern.count(1).get(0).get<uint32_t>(5));
+		spd::log()->info("{} -> KeyBtnTrgTransitionHook (trg) applied", __FUNCTION__);
+	}
+
+	// IAT hook: alias B (and full-forward stick) → A at XInput level, before any game processing
+	HookXInputGetState();
 }

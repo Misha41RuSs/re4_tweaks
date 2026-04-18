@@ -6,6 +6,7 @@
 
 std::string gameVersion;
 bool gameIsDebugBuild = false;
+extern int RawAnalogLY;
 
 SND_CTRL* Snd_ctrl_work = nullptr; // extern inside Game.h
 SUB_SCREEN* SubScreenWk = nullptr; // extern inside sscrn.h
@@ -443,16 +444,18 @@ void SetMouseAimingMode(MouseAimingModes newMode)
 	return;
 }
 
-static uint32_t* ptrKey_btn_on;
-uint64_t  Key_btn_on()
+uint32_t* ptrKey_btn_on;
+uint64_t Key_btn_on()
 {
-	return *(uint64_t*)(ptrKey_btn_on);
+	uint64_t btn = *(uint64_t*)(ptrKey_btn_on);
+	return btn;
 }
 
-static uint32_t* ptrKey_btn_trg;
-uint64_t  Key_btn_trg()
+uint32_t* ptrKey_btn_trg;
+uint64_t Key_btn_trg()
 {
-	return *(uint64_t*)(ptrKey_btn_trg);
+	uint64_t btn = *(uint64_t*)(ptrKey_btn_trg);
+	return btn;
 }
 
 JOY* Joy_ptr = nullptr;

@@ -61,7 +61,7 @@ struct Message
 	int8_t m_jump_max_9F;
 	uint16_t* m_pMes_A0;
 	uint16_t* m_pRetAddr_A4;
-	struct Message::MessageFont* m_pRetFont_A8;
+	struct MessageFont* m_pRetFont_A8;
 	uint32_t m_number_AC[2];
 	uint32_t m_div_B4[2];
 	uint32_t m_number_bak_BC[2];

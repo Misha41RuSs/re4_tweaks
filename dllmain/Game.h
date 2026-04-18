@@ -78,6 +78,8 @@ void SetMouseAimingMode(MouseAimingModes newMode);
 uint64_t Key_btn_on();
 uint64_t Key_btn_trg();
 JOY* JoyPtr();
+extern uint32_t* ptrKey_btn_on; // key_btn_on game global (direct memory)
+extern uint32_t* ptrKey_btn_trg; // key_btn_trg game global (direct memory)
 
 GLOBAL_WK* GlobalPtr();
 DAMAGE* DamagePtr();

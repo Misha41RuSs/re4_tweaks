@@ -1,8 +1,9 @@
 #pragma once
 
 #include <cstring>
-#include <string>
 #include <sstream>
+#include <string>
+#include <type_traits>
 #include <vector>
 
 #include "./com/com_include.h"
@@ -195,8 +196,18 @@ namespace dxvk::str {
 
   template<typename T, typename... Tx>
   void format1(std::stringstream& str, const T& arg, const Tx&... args) {
-    str << arg;
-    format1(str, args...);
+      if constexpr (std::is_same_v<std::decay_t<T>, const wchar_t*> || std::is_same_v<std::decay_t<T>, wchar_t*>) {
+          std::wstring wstr(arg);
+          str << std::string(wstr.begin(), wstr.end());
+      }
+      else if constexpr (std::is_same_v<std::decay_t<T>, std::wstring>) {
+          str << std::string(arg.begin(), arg.end());
+      }
+      else {
+          str << arg;
+      }
+
+      format1(str, args...);
   }
   
   template<typename... Args>

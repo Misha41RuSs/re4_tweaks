@@ -10,6 +10,9 @@
 #include <shared_mutex>
 #include <unordered_map>
 
+extern int RawAnalogLX;
+extern int RawAnalogLY;
+
 typedef void (*HotkeyFunc)();
 
 struct Hotkey {

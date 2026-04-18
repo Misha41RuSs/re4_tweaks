@@ -11,6 +11,7 @@
 #include "UI_Utility.h"
 #include "Trainer.h"
 #include <DirectXMath.h>
+#include "input.hpp"
 
 int flagCategory = 0; // Flag editor category, matches with CategoryInfoIdx enum in Trainer.h
 std::optional<uint32_t> FlagsExtraValue;
@@ -1262,12 +1263,15 @@ void Trainer_Update()
 			stopPlFlagSet = true;
 		}
 
+		float normLY = RawAnalogLY / 32767.0f;
+		bool isAnalogSprint = (normLY > 0.85f); 
+
 		// Input handling
 		bool isPressingFwd = ((Key_btn_on() & (uint64_t)KEY_BTN::KEY_FORWARD) == (uint64_t)KEY_BTN::KEY_FORWARD);
 		bool isPressingBack = ((Key_btn_on() & (uint64_t)KEY_BTN::KEY_BACK) == (uint64_t)KEY_BTN::KEY_BACK);
 		bool isPressingLeft = ((Key_btn_on() & (uint64_t)KEY_BTN::KEY_LEFT) == (uint64_t)KEY_BTN::KEY_LEFT);
 		bool isPressingRight = ((Key_btn_on() & (uint64_t)KEY_BTN::KEY_RIGHT) == (uint64_t)KEY_BTN::KEY_RIGHT);
-		bool isPressingRun = ((Key_btn_on() & (uint64_t)KEY_BTN::KEY_RUN) == (uint64_t)KEY_BTN::KEY_RUN);
+		bool isPressingRun = ((Key_btn_on() & (uint64_t)KEY_BTN::KEY_RUN) == (uint64_t)KEY_BTN::KEY_RUN) || isAnalogSprint;
 		bool isPressingUp = false;
 		bool isPressingDown = false;
 

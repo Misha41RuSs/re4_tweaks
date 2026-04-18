@@ -431,6 +431,7 @@ void re4t::init::KeyboardMouseTweaks()
 	}
 
 	// Hooks to allow toggling sprint instead of needing to hold it
+	// Also adds: run on button B, and run when left stick fully forward
 	{
 		// pl_R1_Run first KEY_RUN check
 		auto pattern = hook::pattern("83 E0 01 33 D2 0B C2 74 ? 8B C1 83 E0 40"); // 7639EB
@@ -442,6 +443,40 @@ void re4t::init::KeyboardMouseTweaks()
 
 				if (!re4t::cfg->bUseSprintToggle)
 					regs.edx ^= regs.edx;
+
+				// Diagnostic: log every time Hook1 fires while B is held
+				if (isController() && JoyPtr() &&
+					((uint32_t)JoyPtr()->on_14 & (uint32_t)JOY_BTN::JOY_B))
+				{
+					static int s_h1Ctr = 0;
+					if (++s_h1Ctr >= 60)
+					{
+						s_h1Ctr = 0;
+						spd::log()->info("[Hook1] CALLED  eax={:#010x}  ecx={:#010x}  key_on={:#010x}",
+							regs.eax, regs.ecx,
+							ptrKey_btn_on ? *(uint32_t*)ptrKey_btn_on : 0u);
+					}
+				}
+
+				// Run on button B or left stick fully forward (controller only).
+				// We force KEY_RUN in both:
+				//   ecx  - local register checked by subsequent 'and eax, 0x40' in this function
+				//   *ptrKey_btn_on - the actual game memory, checked by any memory-read after this point
+				if (isController() && JoyPtr())
+				{
+					JOY* joy = JoyPtr();
+					bool bRun = ((uint32_t)joy->on_14 & (uint32_t)JOY_BTN::JOY_B)
+						|| ((float)RawAnalogLY / 32767.0f > 0.85f);
+
+					if (bRun)
+					{
+						regs.eax = 1; // prevent jz from jumping
+						regs.ecx |= (uint32_t)KEY_BTN::KEY_RUN;
+						// Also write to actual memory so any downstream code reading *ptrKey_btn_on sees KEY_RUN
+						if (ptrKey_btn_on)
+							*(uint32_t*)ptrKey_btn_on |= (uint32_t)KEY_BTN::KEY_RUN;
+					}
+				}
 			}
 		}; injector::MakeInline<SprintToggleHook1>(pattern.count(1).get(0).get<uint32_t>(0), pattern.count(1).get(0).get<uint32_t>(5));
 
@@ -451,6 +486,27 @@ void re4t::init::KeyboardMouseTweaks()
 		{
 			void operator()(injector::reg_pack& regs)
 			{
+				// Run on button B or left stick fully forward (controller only)
+				if (isController() && JoyPtr())
+				{
+					JOY* joy = JoyPtr();
+					bool bRun = false;
+
+					if ((uint32_t)joy->on_14 & (uint32_t)JOY_BTN::JOY_B)
+						bRun = true;
+
+					float deltaLY = (float)RawAnalogLY / 32767.0f;
+					if (deltaLY > 0.85f)
+						bRun = true;
+
+					if (bRun)
+					{
+						regs.ecx |= (uint32_t)KEY_BTN::KEY_RUN;
+						if (ptrKey_btn_on)
+							*(uint32_t*)ptrKey_btn_on |= (uint32_t)KEY_BTN::KEY_RUN;
+					}
+				}
+
 				regs.eax = regs.ecx; // Code we overwrote
 
 				if (!re4t::cfg->bUseSprintToggle)
